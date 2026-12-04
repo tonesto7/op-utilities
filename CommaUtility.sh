@@ -10,8 +10,8 @@
 ###############################################################################
 # Global Variables
 ###############################################################################
-readonly SCRIPT_VERSION="3.2.1"
-readonly SCRIPT_MODIFIED="2026-11-21"
+readonly SCRIPT_VERSION="3.2.2"
+readonly SCRIPT_MODIFIED="2026-12-02"
 readonly SCRIPT_BRANCH="main"
 
 # We unify color-coded messages in a single block for consistency:
@@ -342,6 +342,44 @@ function load_module() {
     return 0
 }
 
+# AGNOS points libEGL.so.1 and libGLESv2.so.2 at comma's Adreno GPU drivers after
+# its image's last ldconfig. Any later apt-get install that runs ldconfig (dpkg's
+# trigger) moves them to the generic glvnd/Mesa libraries instead, and after the
+# next boot nothing can open an EGL display: no boot screen (magic.service) and
+# no openpilot UI. Re-point a link only when it doesn't already resolve to the
+# Adreno file, and only when the device has both Adreno files, so a correct
+# image (or a non-AGNOS machine) is never touched. Don't run ldconfig after this.
+fix_adreno_links() {
+    local lib=/usr/lib/aarch64-linux-gnu
+    local pair link driver
+    local -a repairs=()
+    for pair in libEGL.so.1:libEGL_adreno.so libGLESv2.so.2:libGLESv2_adreno.so; do
+        link="${pair%%:*}"
+        driver="${pair#*:}"
+        [ -f "$lib/$driver" ] || return 0
+        if [ "$(readlink -f "$lib/$link")" != "$(readlink -f "$lib/$driver")" ]; then
+            repairs+=("$pair")
+        fi
+    done
+    [ "${#repairs[@]}" -eq 0 ] && return 0
+
+    echo -ne "│ ${YELLOW}GPU driver links moved off Adreno (${repairs[*]%%:*})${NC} | Repairing...\r\033[K"
+    sudo mount -o rw,remount / >/dev/null 2>&1
+    for pair in "${repairs[@]}"; do
+        sudo ln -sfn "${pair#*:}" "$lib/${pair%%:*}"
+    done
+    sudo mount -o ro,remount / >/dev/null 2>&1
+
+    for pair in "${repairs[@]}"; do
+        if [ "$(readlink -f "$lib/${pair%%:*}")" != "$(readlink -f "$lib/${pair#*:}")" ]; then
+            echo -e "│ ${RED}Could not re-point ${pair%%:*} at ${pair#*:}${NC} | The display may not start after a reboot."
+            return 1
+        fi
+    done
+    echo -e "│ ${GREEN}GPU driver links repaired (${repairs[*]%%:*} -> Adreno)${NC}"
+    return 0
+}
+
 check_prerequisites() {
     local errors=0
     echo -ne "│ Checking Prerequisites...\r\033[K"
@@ -403,6 +441,12 @@ check_prerequisites() {
             fi
         fi
     done
+
+    # apt-get install (above, or by an earlier run or another tool) can move the
+    # GPU driver links. Check every run so a device left without a display is
+    # fixed too, not only one this run installed something on. A failed repair
+    # prints its own warning but doesn't stop the utility from starting.
+    fix_adreno_links || true
 
     if [ $errors -gt 0 ]; then
         echo -e "│ ${YELLOW}Some prerequisites checks failed. Some features may not work correctly.${NC}"
